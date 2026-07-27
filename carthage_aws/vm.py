@@ -153,7 +153,7 @@ class AwsVm(AwsManaged, Machine):
                 self.injector.emit_event(
                     InjectionKey(NetworkLink),
                     "public_address", network_link,
-                    adl_keys=[InjectionKey(NetworkLink, host=self.name)])
+                    addl_keys=[InjectionKey(NetworkLink, host=self.name)])
 
         updated_public_links = []
         updated_private_links = []
@@ -199,6 +199,8 @@ class AwsVm(AwsManaged, Machine):
                     self.connection.client.associate_address(
                         AllocationId=network_link.vpc_address_allocation,
                         NetworkInterfaceId=interface.id)
+                    # Re-associate address so that SSH does not fail on the old stale address
+                    address = IPv4Address(network_link.merged_v4_config.public_address)
                 else:
                     # public_v4_address being updated from association
                     network_link.merged_v4_config.public_address = address
