@@ -1,6 +1,11 @@
 # carthage_aws
 carthage_aws is a plugin for [Carthage](https://github.com/Hadron/carthage) to build/manage objects on Amazon Web Services.
 
+## Session Manager access
+
+See [SSM machine access](docs/ssm.md) for `AwsSsmMixin`, `AwsSsmVm`, guest
+cloud-init provisioning, prerequisites, supported operations, and live tests.
+
 ## Development
 
 Development environments can be setup how ever you want. 

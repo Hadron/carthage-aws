@@ -31,6 +31,11 @@ __all__ += ['AwsHostedZone', 'AwsPrivateHostedZone', 'AwsDnsManagement']
 from .vm import AwsVm, MaybeLocalAwsVm
 __all__ += ['AwsVm', 'MaybeLocalAwsVm']
 
+from .ssm import AwsSsmMixin, AwsSsmVm, SsmCommandResult
+__all__ += ['AwsSsmMixin', 'AwsSsmVm', 'SsmCommandResult']
+from .ssm_cloud_init import DebianLikeAwsSsmInstaller
+__all__ += ['DebianLikeAwsSsmInstaller']
+
 from .image import (
     AwsImage, image_provider, debian_ami_owner, ImageBuilderVolume,
     AttachImageBuilderVolume, build_ami
@@ -57,6 +62,9 @@ class AwsConfig(ConfigSchema, prefix = "aws"):
     profile: ConfigString
     #:AWS region
     region: ConfigString
+
+    #: Controller executable for Session Manager data-channel sessions.
+    ssm_session_manager_plugin: ConfigString = 'session-manager-plugin'
 
     #:AWS VPC name
     vpc_name: ConfigString
