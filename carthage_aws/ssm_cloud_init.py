@@ -1,6 +1,15 @@
+# Copyright (C) 2026, Hadron Industries, Inc.
+# Carthage is free software; you can redistribute it and/or modify
+# it under the terms of the GNU Lesser General Public License version 3
+# as published by the Free Software Foundation. It is distributed
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the file
+# LICENSE for details.
 """Optional cloud-init bootstrap for Debian/Ubuntu guests using AWS SSM."""
 
 from carthage.cloud_init import CloudInitConfig, CloudInitPlugin
+
+__all__ = []
 
 
 _INSTALLER_PATH = '/usr/local/sbin/carthage-install-aws-ssm'
@@ -62,3 +71,6 @@ class DebianLikeAwsSsmInstaller(CloudInitPlugin):
             'content': _INSTALLER,
         })
         config.user_data.setdefault('runcmd', []).append([_INSTALLER_PATH])
+
+
+__all__ += ['DebianLikeAwsSsmInstaller']

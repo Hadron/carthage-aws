@@ -1,3 +1,10 @@
+# Copyright (C) 2026, Hadron Industries, Inc.
+# Carthage is free software; you can redistribute it and/or modify
+# it under the terms of the GNU Lesser General Public License version 3
+# as published by the Free Software Foundation. It is distributed
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the file
+# LICENSE for details.
 """SSM access to EC2 machines without guest SSH credentials."""
 
 import asyncio
@@ -17,34 +24,79 @@ import uuid
 
 from botocore.exceptions import ClientError
 from carthage import sh
+from carthage.ssh import sftp_server_locations
 from .vm import AwsVm
 
-__all__ = ['AwsSsmMixin', 'AwsSsmVm', 'SsmCommandResult']
+__all__ = []
 logger = logging.getLogger(__name__)
+_pending_cleanup = set()
+
+
+def _background_cleanup(awaitable):
+    """Retain cleanup until completion and report ordinary failures."""
+    async def finish():
+        try:
+            await awaitable
+        except Exception:
+            logger.warning('Unable to clean up SSM resource', exc_info=True)
+    task = asyncio.create_task(finish())
+    _pending_cleanup.add(task)
+    task.add_done_callback(_pending_cleanup.discard)
+    return task
+
+
+async def _cleanup(awaitable):
+    """Wait for owned cleanup, but let cancellation detach the caller promptly.
+
+    Cleanup continues in a retained, shielded task if the caller is cancelled.
+    Loop shutdown or process termination can still prevent remote cleanup.
+    """
+    task = _background_cleanup(awaitable)
+    caller = asyncio.current_task()
+    if caller is not None and caller.cancelling():
+        return
+    await asyncio.shield(task)
 
 
 async def _create_resource(create, release, **kwargs):
-    """Retain ownership when a non-cancellable AWS thread finishes after cancellation."""
+    """Run synchronous acquisition without losing a late response on cancellation.
+
+    On success, return the response and transfer release responsibility to the
+    caller.  If cancelled before that transfer, propagate cancellation promptly
+    and retain a background task that waits for creation and calls release with
+    the complete response.  Both callables run in threads; cancellation cannot
+    stop an in-flight SDK request.  Cleanup failures are logged, not substituted
+    for the original cancellation.  Cleanup requires a running event loop and is
+    best effort, not a guarantee across process shutdown.
+    """
     task = asyncio.create_task(asyncio.to_thread(create, **kwargs))
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
         async def finish():
-            try:
-                resource = await task
-                await asyncio.to_thread(release, resource)
-            except Exception:
-                logger.warning('Unable to release cancelled SSM resource', exc_info=True)
-        cleanup = asyncio.create_task(finish())
-        while not cleanup.done():
-            # Repeated cancellation must not discard the eventual resource ID.
-            with contextlib.suppress(asyncio.CancelledError):
-                await asyncio.shield(cleanup)
+            resource = await task
+            await asyncio.to_thread(release, resource)
+        _background_cleanup(finish())
         raise
 
 
+@contextlib.asynccontextmanager
+async def _ssm_session(client, **kwargs):
+    """Own a port-forwarding session, including late creation and exit cleanup."""
+    def release(response):
+        return client.terminate_session(SessionId=response['SessionId'])
+    session = await _create_resource(client.start_session, release, **kwargs)
+    try:
+        yield session
+    finally:
+        await _cleanup(asyncio.to_thread(release, session))
+
+
 def _socat_quote(value):
-    # socat understands double quotes/backslash escaping but not JSON's \\uXXXX.
+    # JSON's \\uXXXX escapes are not understood by socat.  Reject control
+    # characters and surrogate code points rather than address a different file.
+    if any(ord(c) < 32 or 0xD800 <= ord(c) <= 0xDFFF for c in value):
+        raise ValueError('Unsupported control character or surrogate in socat address')
     return json.dumps(value, ensure_ascii=False)
 
 
@@ -67,6 +119,9 @@ class SsmCommandResult:
         return self.stdout
 
 
+__all__ += ['SsmCommandResult']
+
+
 async def _stop_process(process):
     if process is None:
         return
@@ -81,7 +136,25 @@ async def _stop_process(process):
         await process.wait()
 
 
+async def _start_session_plugin(plugin, session, client, target, log):
+    """Pass session credentials through the plugin's supported child environment."""
+    return await asyncio.create_subprocess_exec(
+        plugin, 'AWS_SSM_START_SESSION_RESPONSE', client.meta.region_name, 'StartSession', '',
+        json.dumps({'Target': target}), client.meta.endpoint_url,
+        stdin=asyncio.subprocess.DEVNULL, stdout=log, stderr=log,
+        start_new_session=True,
+        env={**os.environ, 'AWS_SSM_START_SESSION_RESPONSE': json.dumps(session)})
+
+
 async def _local(*args):
+    """Execute local argv without a shell and return captured stdout bytes.
+
+    Log argv at debug level; failures include argv, status and decoded stderr.
+    Arguments and stderr are not redacted.  On exit, stop the private process
+    group, retaining cleanup in the background if the caller is cancelled.
+    """
+    args = tuple(map(str, args))
+    logger.debug('Running local SSM helper: %r', args)
     process = await asyncio.create_subprocess_exec(
         *map(str, args), stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
@@ -89,12 +162,10 @@ async def _local(*args):
     try:
         out, err = await process.communicate()
         if process.returncode:
-            # Never include argument vectors: session tokens and private filenames
-            # can be present in helper commands.
-            raise RuntimeError(f'{Path(args[0]).name} failed: {err.decode(errors="replace")}')
+            raise RuntimeError(f'{args!r} failed ({process.returncode}): {err.decode(errors="replace")}')
         return out
     finally:
-        await _stop_process(process)
+        await _cleanup(_stop_process(process))
 
 
 class AwsSsmMixin:
@@ -142,15 +213,11 @@ class AwsSsmMixin:
                         break
                     await asyncio.sleep(.5)
         except BaseException:
-            # Best effort: a cancellation must not leave a command deliberately
-            # running, but cleanup errors must not replace the original error.
-            with contextlib.suppress(Exception):
-                await asyncio.to_thread(client.cancel_command, CommandId=command_id, InstanceIds=[self.id])
+            _background_cleanup(asyncio.to_thread(
+                client.cancel_command, CommandId=command_id, InstanceIds=[self.id]))
             raise
         stdout = result.get('StandardOutputContent', '').encode()
         stderr = result.get('StandardErrorContent', '').encode()
-        if len(stdout) >= 24000 or len(stderr) >= 8000 or b'output truncated' in (stdout + stderr).lower():
-            raise RuntimeError('SSM Run Command output may be truncated; large output is unsupported')
         code = result['ResponseCode']
         if code != 0:
             if code < 0:
@@ -195,29 +262,31 @@ class AwsSsmMixin:
         config_dir = Path(self.config_layout.local_run_dir)
         config_dir.mkdir(parents=True, exist_ok=True)
         client = await self._ssm_client()
-        session = None
-        process = None
-        async with self.machine_running(ssh_online=True):
-            with tempfile.TemporaryDirectory(prefix='ssm-', dir=config_dir) as tmp:
-                directory = Path(tmp)
-                try:
-                    await _local('openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
-                                 '-keyout', directory/'client.key', '-out', directory/'client.crt',
-                                 '-days', '1', '-subj', '/CN=carthage-ssm-client')
-                    (directory/'client.key').chmod(0o600)
-                    public = base64.b64encode((directory/'client.crt').read_bytes()).decode()
-                    relay = [
-                        'socat', '-d', '-d', '-t', '60',
-                        f'OPENSSL-LISTEN:0,bind=127.0.0.1,reuseaddr,fork,max-children=64,'
-                        f'cert={remote_dir}/server.crt,key={remote_dir}/server.key,'
-                        f'cafile={remote_dir}/client.crt,verify=1', destination]
-                    # Guest keys are generated on the guest. Only public certificates
-                    # pass through Run Command's parameters/output.
-                    setup = f'''set -eu
+        stack = contextlib.AsyncExitStack()
+        try:
+            await stack.enter_async_context(self.machine_running(ssh_online=True))
+            directory = Path(stack.enter_context(
+                tempfile.TemporaryDirectory(prefix='ssm-', dir=config_dir)))
+            stack.push_async_callback(
+                self._ssm_script, f'systemctl stop {unit}; rm -rf -- {remote_dir}')
+            await _local('openssl', 'req', '-x509', '-newkey', 'ec',
+                         '-pkeyopt', 'ec_paramgen_curve:secp384r1', '-nodes',
+                         '-keyout', directory/'client.key', '-out', directory/'client.crt',
+                         '-days', '1', '-subj', '/CN=carthage-ssm-client')
+            (directory/'client.key').chmod(0o600)
+            public = base64.b64encode((directory/'client.crt').read_bytes()).decode()
+            relay = [
+                'socat', '-d', '-d', '-t', '60',
+                f'OPENSSL-LISTEN:0,bind=127.0.0.1,reuseaddr,fork,max-children=64,'
+                f'cert={remote_dir}/server.crt,key={remote_dir}/server.key,'
+                f'cafile={remote_dir}/client.crt,verify=1', destination]
+            # Guest keys are generated on the guest. Only public certificates
+            # pass through Run Command's parameters/output.
+            setup = f'''set -eu
 umask 077
 mkdir {remote_dir}
 printf %s {public} | base64 -d > {remote_dir}/client.crt
-openssl req -x509 -newkey rsa:2048 -nodes -keyout {remote_dir}/server.key \
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 -nodes -keyout {remote_dir}/server.key \
     -out {remote_dir}/server.crt -days 1 -subj /CN=carthage-ssm-guest 2>/dev/null
 chown -R {shlex.quote(user)} {remote_dir}
 systemd-run --quiet --collect --unit={unit} --uid={shlex.quote(user)} --property=RuntimeMaxSec=3600 {shlex.join(relay)}
@@ -230,54 +299,44 @@ done
 journalctl -u {unit} -o cat --no-pager >&2
 exit 1
 '''
-                    response = str(await self._ssm_script(setup))
-                    match = re.search(r'^PORT=(\d+)$', response, re.M)
-                    cert = response[response.index('-----BEGIN CERTIFICATE-----'):]
-                    if match is None:
-                        raise RuntimeError('Guest relay did not report a listening port')
-                    (directory/'server.crt').write_text(cert)
-                    with socket.socket() as reserve:
-                        reserve.bind(('127.0.0.1', 0))
-                        local_port = reserve.getsockname()[1]
-                    session = await _create_resource(
-                        client.start_session,
-                        lambda r: client.terminate_session(SessionId=r['SessionId']),
-                        Target=self.id,
-                        DocumentName='AWS-StartPortForwardingSession',
-                        Parameters={'portNumber': [match[1]], 'localPortNumber': [str(local_port)]})
-                    session.pop('ResponseMetadata', None)
-                    with (directory/'plugin.log').open('wb') as log:
-                        process = await asyncio.create_subprocess_exec(
-                            plugin, json.dumps(session), client.meta.region_name, 'StartSession', '',
-                            json.dumps({'Target': self.id}), client.meta.endpoint_url,
-                            stdin=asyncio.subprocess.DEVNULL, stdout=log, stderr=log,
-                            start_new_session=True)
-                    for _ in range(100):
-                        if process.returncode is not None:
-                            raise RuntimeError('Session Manager plugin exited before forwarding was ready')
-                        try:
-                            _reader, writer = await asyncio.open_connection('127.0.0.1', local_port)
-                            writer.close()
-                            await writer.wait_closed()
-                            break
-                        except OSError:
-                            await asyncio.sleep(.1)
-                    else:
-                        raise TimeoutError('Session Manager plugin did not open its local port')
-                    yield (f'OPENSSL:127.0.0.1:{local_port},'
-                           f'cert={_socat_quote(str(directory/"client.crt"))},'
-                           f'key={_socat_quote(str(directory/"client.key"))},'
-                           f'cafile={_socat_quote(str(directory/"server.crt"))},'
-                           'commonname=carthage-ssm-guest,verify=1')
-                finally:
-                    await _stop_process(process)
-                    if session is not None:
-                        with contextlib.suppress(Exception):
-                            await asyncio.to_thread(client.terminate_session, SessionId=session['SessionId'])
-                    # Run while the machine_running context is still held.
-                    with contextlib.suppress(Exception):
-                        await self._ssm_script(
-                            f'systemctl stop {unit}; rm -rf -- {remote_dir}')
+            response = str(await self._ssm_script(setup))
+            match = re.search(r'^PORT=(\d+)$', response, re.M)
+            cert = response[response.index('-----BEGIN CERTIFICATE-----'):]
+            if match is None:
+                raise RuntimeError('Guest relay did not report a listening port')
+            (directory/'server.crt').write_text(cert)
+            with socket.socket() as reserve:
+                reserve.bind(('127.0.0.1', 0))
+                local_port = reserve.getsockname()[1]
+            session = await stack.enter_async_context(_ssm_session(
+                client, Target=self.id,
+                DocumentName='AWS-StartPortForwardingSession',
+                Parameters={'portNumber': [match[1]], 'localPortNumber': [str(local_port)]}))
+            session.pop('ResponseMetadata', None)
+            with (directory/'plugin.log').open('wb') as log:
+                process = await _start_session_plugin(plugin, session, client, self.id, log)
+            stack.push_async_callback(_stop_process, process)
+            for _ in range(100):
+                if process.returncode is not None:
+                    raise RuntimeError('Session Manager plugin exited before forwarding was ready')
+                try:
+                    _reader, writer = await asyncio.open_connection('127.0.0.1', local_port)
+                    writer.close()
+                    await writer.wait_closed()
+                    break
+                except OSError:
+                    await asyncio.sleep(.1)
+            else:
+                raise TimeoutError('Session Manager plugin did not open its local port')
+            yield (f'OPENSSL:127.0.0.1:{local_port},'
+                   f'cert={_socat_quote(str(directory/"client.crt"))},'
+                   f'key={_socat_quote(str(directory/"client.key"))},'
+                   f'cafile={_socat_quote(str(directory/"server.crt"))},'
+                   'commonname=carthage-ssm-guest,verify=1')
+        finally:
+            # The stack owns the guest lifetime and certificate directory until
+            # teardown finishes, even if a caller stops waiting for cleanup.
+            await _cleanup(stack.aclose())
 
     @contextlib.asynccontextmanager
     async def socket_forward(self, path, user=None):
@@ -291,8 +350,10 @@ exit 1
         than being transparently reconnected.
         """
         path = os.fspath(path)
-        if not path.startswith('/') or any(c in path for c in '\n\r\x00'):
+        if not isinstance(path, str) or not path.startswith('/') or any(c in path for c in '\n\r\x00'):
             raise ValueError('socket_forward requires an absolute Unix socket path')
+        if len(os.fsencode(path)) > 107:
+            raise ValueError('Unix socket path is too long')
         # socat quotes, independently of shell quotes, protect address separators.
         destination = 'UNIX-CONNECT:' + _socat_quote(path)
         user = self.runas_user if user is None else user
@@ -301,9 +362,10 @@ exit 1
                 local_socket = Path(tmp)/'socket'
                 if len(os.fsencode(local_socket)) > 107:
                     raise ValueError('local_run_dir is too long for a Unix socket')
+                listener = f'UNIX-LISTEN:{_socat_quote(str(local_socket))},fork,mode=0600,unlink-early'
+                local_socket.unlink(missing_ok=True)
                 process = await asyncio.create_subprocess_exec(
-                    'socat', '-t', '60',
-                    f'UNIX-LISTEN:{_socat_quote(str(local_socket))},fork,mode=0600', address,
+                    'socat', '-t', '60', listener, address,
                     stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.DEVNULL, start_new_session=True)
                 try:
@@ -317,15 +379,14 @@ exit 1
                         raise TimeoutError('Local socket relay did not start')
                     yield local_socket
                 finally:
-                    await _stop_process(process)
+                    await _cleanup(_stop_process(process))
 
     @contextlib.asynccontextmanager
     async def filesystem_access(self, user=None):
         user = self.runas_user if user is None else user
         # Debian/Ubuntu as well as RPM installations are supported without an SSH
         # subsystem. The shell executes as the requested filesystem user.
-        finder = ('for p in /usr/lib/openssh/sftp-server /usr/lib/sftp-server '
-                  '/usr/libexec/openssh/sftp-server; do '
+        finder = (f'for p in {shlex.join(sftp_server_locations)}; do '
                   'if [ -x "$p" ]; then exec "$p"; fi; done; exit 127')
         destination = 'EXEC:' + _socat_quote('sh -c ' + shlex.quote(finder))
         async with self._ssm_relay(destination, user) as address:
@@ -349,16 +410,24 @@ exit 1
                         raise TimeoutError('SSM sshfs did not mount')
                     yield path
             finally:
-                try:
-                    if os.path.ismount(path):
-                        await _local('fusermount3', '-uz', path)
-                finally:
-                    await _stop_process(process)
-                    # Never recursively delete a mountpoint: if unmount failed,
-                    # rmtree could delete files on the guest through the mount.
-                    if not os.path.ismount(path):
-                        path.rmdir()
+                async def cleanup_filesystem():
+                    try:
+                        if os.path.ismount(path):
+                            await _local('fusermount3', '-uz', path)
+                    finally:
+                        await _stop_process(process)
+                        # Never recursively delete a mountpoint: if unmount failed,
+                        # rmtree could delete files on the guest through the mount.
+                        if not os.path.ismount(path):
+                            path.rmdir()
+                await _cleanup(cleanup_filesystem())
+
+
+__all__ += ['AwsSsmMixin']
 
 
 class AwsSsmVm(AwsSsmMixin, AwsVm):
     """AwsVm using Systems Manager instead of SSH."""
+
+
+__all__ += ['AwsSsmVm']

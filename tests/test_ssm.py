@@ -1,3 +1,10 @@
+# Copyright (C) 2026, Hadron Industries, Inc.
+# Carthage is free software; you can redistribute it and/or modify
+# it under the terms of the GNU Lesser General Public License version 3
+# as published by the Free Software Foundation. It is distributed
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the file
+# LICENSE for details.
 """SSM protocol/provisioning tests and integration with the normal AWS test layout."""
 # pytest fixtures intentionally share their names with test arguments.
 # pylint: disable=redefined-outer-name
@@ -22,7 +29,10 @@ from carthage.modeling import CarthageLayout, MachineModel, machine_implementati
 from carthage.cloud_init import CloudInitConfig, CloudInitPlugin
 import carthage_aws
 from carthage_aws import AwsSsmVm
-from carthage_aws.ssm import AwsSsmMixin, SsmCommandResult, _create_resource, _socat_quote
+from carthage_aws.ssm import (
+    AwsSsmMixin, SsmCommandResult, _create_resource, _socat_quote,
+    _pending_cleanup, _cleanup, _ssm_session, _local, _start_session_plugin,
+)
 from carthage_aws.ssm_cloud_init import DebianLikeAwsSsmInstaller, _INSTALLER
 
 @pytest.mark.parametrize('resource', ['command', 'session'])
@@ -61,16 +71,145 @@ def test_cancel_during_resource_creation(resource):
                 task.cancel()
                 await asyncio.sleep(0)
                 task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 1)
+                assert not release_thread.is_set()
+                assert _pending_cleanup
             finally:
                 release_thread.set()
-            with pytest.raises(asyncio.CancelledError):
-                await task
+            await asyncio.wait_for(asyncio.gather(*_pending_cleanup), 5)
             stub.assert_no_pending_responses()
     asyncio.run(check())
 
 
+def test_cancel_polling_does_not_wait_for_cancel_command():
+    async def check():
+        client = boto3.client('ssm', region_name='us-east-1',
+                              aws_access_key_id='testing', aws_secret_access_key='testing')
+        polling, finish_poll, cancelling, finish_cancel = (threading.Event() for _ in range(4))
+        def poll_gate(**_kwargs):
+            polling.set()
+            assert finish_poll.wait(5)
+        def cancel_gate(**_kwargs):
+            cancelling.set()
+            assert finish_cancel.wait(5)
+        client.meta.events.register('after-call.ssm.GetCommandInvocation', poll_gate)
+        client.meta.events.register('before-parameter-build.ssm.CancelCommand', cancel_gate)
+        with Stubber(client) as stub:
+            cid = '00000000-0000-0000-0000-000000000000'
+            stub.add_response('send_command', {'Command': {'CommandId': cid}})
+            stub.add_response('get_command_invocation', {'Status': 'Success', 'ResponseCode': 0})
+            stub.add_response('cancel_command', {}, {'CommandId': cid, 'InstanceIds': [CommandMachine.id]})
+            machine = CommandMachine(client)
+            task = asyncio.create_task(machine.run_command('true'))
+            try:
+                assert await asyncio.to_thread(polling.wait, 5)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 1)
+                assert await asyncio.to_thread(cancelling.wait, 5)
+                assert not finish_cancel.is_set()
+                finish_cancel.set()
+                await asyncio.wait_for(asyncio.gather(*_pending_cleanup), 5)
+            finally:
+                finish_cancel.set()
+                finish_poll.set()
+            # Join the in-flight SDK worker before leaving its Stubber scope.
+            for _ in range(100):
+                try:
+                    stub.assert_no_pending_responses()
+                    break
+                except AssertionError:
+                    await asyncio.sleep(.01)
+            stub.assert_no_pending_responses()
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize('cancel_body', [False, True])
+def test_cleanup_remains_owned_after_cancellation(cancel_body):
+    async def check():
+        entered, finish, released = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        async def release():
+            entered.set()
+            await finish.wait()
+            released.set()
+        async def operation():
+            if cancel_body:
+                try:
+                    await asyncio.Future()
+                finally:
+                    await _cleanup(release())
+            else:
+                await _cleanup(release())
+        task = asyncio.create_task(operation())
+        await asyncio.sleep(0)
+        if not cancel_body:
+            await entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 1)
+        assert not released.is_set()
+        finish.set()
+        await asyncio.wait_for(asyncio.gather(*_pending_cleanup), 5)
+        assert released.is_set()
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize('failed', [False, True])
+def test_session_context_terminates(failed):
+    async def check():
+        client = boto3.client('ssm', region_name='us-east-1',
+                              aws_access_key_id='testing', aws_secret_access_key='testing')
+        response = {'SessionId': 'test-session', 'StreamUrl': 'wss://example.test', 'TokenValue': 'testing'}
+        with Stubber(client) as stub:
+            stub.add_response('start_session', response, {'Target': 'i-test'})
+            stub.add_response('terminate_session', {}, {'SessionId': 'test-session'})
+            try:
+                async with _ssm_session(client, Target='i-test') as session:
+                    assert session == response
+                    if failed:
+                        raise ValueError('body failed')
+            except ValueError:
+                assert failed
+            stub.assert_no_pending_responses()
+    asyncio.run(check())
+
+
+def test_local_diagnostics_include_argv(caplog):
+    import sys
+    caplog.set_level('DEBUG', logger='carthage_aws.ssm')
+    with pytest.raises(RuntimeError) as error:
+        asyncio.run(_local(sys.executable, '-c', 'import sys; sys.stderr.write("failure"); sys.exit(3)',
+                           'argument with spaces'))
+    assert 'argument with spaces' in str(error.value)
+    assert 'failure' in str(error.value)
+    assert 'argument with spaces' in caplog.text
+
+
+def test_plugin_session_uses_child_environment(tmp_path):
+    import sys
+    from types import SimpleNamespace
+    plugin = tmp_path/'plugin'
+    plugin.write_text(f'#!{sys.executable}\nimport os,sys,json\n'
+                      'assert "TokenValue" not in " ".join(sys.argv)\n'
+                      'print(json.loads(os.environ[sys.argv[1]])["TokenValue"])\n')
+    plugin.chmod(0o700)
+    client = SimpleNamespace(meta=SimpleNamespace(region_name='us-east-1', endpoint_url='https://example.test'))
+    async def check():
+        with tempfile.TemporaryFile() as log:
+            process = await _start_session_plugin(str(plugin), {'TokenValue': 'test-token'}, client, 'i-test', log)
+            assert await asyncio.wait_for(process.wait(), 5) == 0
+            log.seek(0)
+            assert log.read() == b'test-token\n'
+        assert 'AWS_SSM_START_SESSION_RESPONSE' not in os.environ
+    asyncio.run(check())
+
+
 @pytest.mark.skipif(shutil.which('socat') is None, reason='requires controller socat')
-@pytest.mark.parametrize('filename', ['café.sock', 'a : , " \\.sock'])
+@pytest.mark.parametrize('filename', [
+    'café.sock', 'a : , " \\.sock', 'a,mode=0777.sock', 'a!!EXEC:id.sock',
+    'a;$(false).sock', 'literal\\n.sock',
+])
 def test_socat_socket_path_quoting(filename):
     # Exercise socat's parser, rather than assuming JSON is equivalent quoting.
     with tempfile.TemporaryDirectory(prefix='sock-') as tmp:
@@ -92,6 +231,119 @@ def test_socat_socket_path_quoting(filename):
                 if process.poll() is None:
                     process.kill()
                     process.wait()
+
+
+@pytest.mark.parametrize('character', [chr(i) for i in range(32)] + ['\ud800', '\udfff'])
+def test_socat_rejects_unrepresentable_characters(character):
+    with pytest.raises(ValueError):
+        _socat_quote('/tmp/a' + character + '.sock')
+
+
+@pytest.mark.skipif(any(shutil.which(tool) is None for tool in ('openssl', 'socat')),
+                    reason='requires OpenSSL and socat')
+def test_ec_certificates_with_mutual_tls(socket_directory):
+    import time
+    directory = socket_directory
+    for peer in ('client', 'server'):
+        asyncio.run(_local('openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt',
+                           'ec_paramgen_curve:secp384r1', '-nodes',
+                           '-keyout', directory/f'{peer}.key', '-out', directory/f'{peer}.crt',
+                           '-days', '1', '-subj', f'/CN=carthage-ssm-{peer}'))
+    with socket.socket() as reserve:
+        reserve.bind(('127.0.0.1', 0))
+        port = reserve.getsockname()[1]
+    server_address = (f'OPENSSL-LISTEN:{port},bind=127.0.0.1,reuseaddr,fork,verify=1,'
+                      f'cert={directory}/server.crt,key={directory}/server.key,cafile={directory}/client.crt')
+    client_address = (f'OPENSSL:127.0.0.1:{port},verify=1,commonname=carthage-ssm-server,'
+                      f'cert={directory}/client.crt,key={directory}/client.key,cafile={directory}/server.crt')
+    with subprocess.Popen(['socat', server_address, 'EXEC:cat'], stderr=subprocess.PIPE) as server:
+        try:
+            for _ in range(50):
+                try:
+                    with socket.create_connection(('127.0.0.1', port), timeout=.1):
+                        break
+                except OSError:
+                    time.sleep(.02)
+            else:
+                pytest.fail('TLS listener did not start')
+            client = subprocess.run(['socat', '-T', '3', 'STDIO', client_address],
+                                    input=b'ec-mutual-tls', capture_output=True, timeout=5, check=False)
+            assert client.returncode == 0, client.stderr
+            assert client.stdout == b'ec-mutual-tls'
+        finally:
+            server.terminate()
+            server.wait(timeout=5)
+
+
+@pytest.fixture
+def socket_directory():
+    # pytest's descriptive tmp_path names can exceed sockaddr_un.sun_path.
+    with tempfile.TemporaryDirectory(prefix='sock-') as directory:
+        yield Path(directory)
+
+
+@pytest.mark.skipif(shutil.which('socat') is None, reason='requires controller socat')
+@pytest.mark.parametrize('entry', ['file', 'socket', 'symlink', 'dangling'])
+def test_socket_listener_unlinks_without_following(socket_directory, monkeypatch, entry):
+    import contextlib
+    from types import SimpleNamespace
+
+    # Keep paths short and exercise relative local_run_dir and ancestor symlinks.
+    monkeypatch.chdir(socket_directory)
+    Path('real').mkdir()
+    Path('local').symlink_to('real', target_is_directory=True)
+    canary = Path('canary').absolute()
+    canary.write_text('unchanged', encoding='utf-8')
+    temporary_directory = tempfile.TemporaryDirectory
+
+    def directory_with_entry(*args, **kwargs):
+        # The caller owns and enters the returned context manager.
+        directory = temporary_directory(*args, **kwargs)  # pylint: disable=consider-using-with
+        path = Path(directory.name)/'socket'
+        if entry == 'file':
+            path.write_text('stale', encoding='utf-8')
+        elif entry == 'socket':
+            with socket.socket(socket.AF_UNIX) as stale:
+                stale.bind(str(path))
+        else:
+            path.symlink_to(canary if entry == 'symlink' else canary.with_name('missing'))
+        return directory
+
+    monkeypatch.setattr(tempfile, 'TemporaryDirectory', directory_with_entry)
+
+    class RelayMachine(AwsSsmMixin):
+        runas_user = 'root'
+
+        def __init__(self):
+            self.config_layout = SimpleNamespace(local_run_dir='local')
+
+        @contextlib.asynccontextmanager
+        async def _ssm_relay(self, destination, user):
+            assert destination == 'UNIX-CONNECT:' + _socat_quote(str(target))
+            yield destination
+
+    async def check():
+        async def echo(reader, writer):
+            writer.write(await reader.read(100))
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+
+        async with await asyncio.start_unix_server(echo, path=str(target)):
+            async with RelayMachine().socket_forward(target) as local:
+                assert local.is_socket() and not local.is_symlink()
+                assert local.stat().st_mode & 0o777 == 0o600
+                reader, writer = await asyncio.open_unix_connection(str(local))
+                writer.write(b'exact-path')
+                await writer.drain()
+                assert await asyncio.wait_for(reader.readexactly(10), 5) == b'exact-path'
+                writer.close()
+                await writer.wait_closed()
+            assert not local.exists()
+        assert canary.read_text(encoding='utf-8') == 'unchanged'
+
+    target = Path('target.sock').absolute()
+    asyncio.run(check())
 
 
 class CommandMachine(AwsSsmMixin):
@@ -164,18 +416,34 @@ def test_bg_still_waits_for_completion(command_machine, bg):
     assert asyncio.run(machine.run_command('true', _bg=bg)).exit_code == 0
 
 
-def test_truncation_is_not_silently_successful(command_machine):
+@pytest.mark.parametrize('stdout,stderr', [
+    ('x' * 24000, ''), ('', 'x' * 8000), ('é' * 12000, ''),
+    ('literal output truncated text', ''), ('--output truncated--', ''),
+])
+@pytest.mark.parametrize('code', [0, 3])
+def test_ssm_output_is_preserved(command_machine, stdout, stderr, code):
     machine, stub = command_machine
-    queue_command(stub, machine, 'cd / && exec true', stdout='x'*24000)
-    with pytest.raises(RuntimeError, match='truncated'):
-        asyncio.run(machine.run_command('true'))
+    queue_command(stub, machine, 'cd / && exec true',
+                  code=code, stdout=stdout, stderr=stderr)
+    if code:
+        with pytest.raises(sh.ErrorReturnCode_3) as error:
+            asyncio.run(machine.run_command('true'))
+        result = error.value
+    else:
+        result = asyncio.run(machine.run_command('true'))
+    assert result.stdout == stdout.encode()
+    assert result.stderr == stderr.encode()
 
 
-def test_invalid_socket_path_fails_before_aws(command_machine):
+@pytest.mark.parametrize('path', [
+    'relative.sock', '/tmp/a\x00b', '/tmp/a\nb', '/tmp/a\rb',
+    '/tmp/a\vb', '/tmp/a\x1bb', '/' + 'a' * 108,
+])
+def test_invalid_socket_path_fails_before_aws(command_machine, path):
     machine, _ = command_machine
     async def check():
-        with pytest.raises(ValueError, match='absolute'):
-            async with machine.socket_forward('relative.sock'):
+        with pytest.raises(ValueError):
+            async with machine.socket_forward(path):
                 pass
     asyncio.run(check())
 
