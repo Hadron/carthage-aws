@@ -10,6 +10,7 @@
 import asyncio
 import base64
 import contextlib
+from collections.abc import Callable
 import dataclasses
 import json
 import logging
@@ -25,6 +26,7 @@ import uuid
 from botocore.exceptions import ClientError
 from carthage import sh
 from carthage.ssh import sftp_server_locations
+from carthage.machine import MachineCommandArgs, MachineCommandStream, filesystem_from_stream
 from .vm import AwsVm
 
 __all__ = []
@@ -382,45 +384,83 @@ exit 1
                     await _cleanup(_stop_process(process))
 
     @contextlib.asynccontextmanager
-    async def filesystem_access(self, user=None):
+    async def socket_service(self, command: Callable[[Path], MachineCommandArgs], *,
+                             user=None, stderr: Callable[[bytes], None] | None = None):  # pylint: disable=unused-argument
+        """Run a foreground Unix service and expose independent local connections.
+
+        SSM cannot stream guest stderr callbacks: service diagnostics remain in
+        the guest journal under the carthage-ssm-service-* unit. The callback is
+        accepted for Machine API compatibility but is not invoked.
+        """
         user = self.runas_user if user is None else user
-        # Debian/Ubuntu as well as RPM installations are supported without an SSH
-        # subsystem. The shell executes as the requested filesystem user.
+        unit = 'carthage-ssm-service-' + uuid.uuid4().hex
+        directory = Path('/run') / unit
+        path = directory / 'socket'
+        args = command(path)
+        if isinstance(args, (str, bytes)) or not args:
+            raise ValueError('socket_service requires an argv sequence')
+        args = tuple(args)
+        stack = contextlib.AsyncExitStack()
+        try:
+            await stack.enter_async_context(self.machine_running(ssh_online=True))
+            stack.push_async_callback(
+                self._ssm_script, f'systemctl stop {unit}; rm -rf -- {directory}')
+            await self._ssm_script(
+                f'set -eu; mkdir -m 700 {directory}; chown {shlex.quote(user)} {directory}; '
+                f'systemd-run --quiet --collect --unit={unit} --uid={shlex.quote(user)} '
+                f'--expand-environment=no --property=RuntimeMaxSec=3600 {shlex.join(list(map(os.fspath, args)))}; '
+                f'for attempt in $(seq 1 100); do test ! -S {path} || exit 0; sleep .1; done; '
+                f'journalctl -u {unit} -o cat --no-pager >&2; exit 1')
+            local = await stack.enter_async_context(self.socket_forward(path, user=user))
+            yield local
+        finally:
+            await _cleanup(stack.aclose())
+
+    @contextlib.asynccontextmanager
+    async def command_stream(self, command: MachineCommandArgs, *, user=None,
+                             stderr: Callable[[bytes], None] | None = None):  # pylint: disable=unused-argument
+        """Borrow a full-duplex binary descriptor for one remote command.
+
+        Descriptors are valid only in this context. Guest command stderr stays
+        in the relay's guest journal, not protocol stdout; SSM cannot deliver it
+        to the optional diagnostic callback. Remote command exit status is not
+        available; after directional EOF the relay permits up to 60 seconds for
+        the other direction. Guest helpers have a one-hour lifetime.
+        """
+        if not command or isinstance(command, (str, bytes)):
+            raise ValueError('command_stream requires an argv sequence')
+        user = self.runas_user if user is None else user
+        script = 'exec ' + shlex.join(list(map(os.fspath, command)))
+        # Encode the shell program so socat's EXEC parser cannot reinterpret argv.
+        encoded = base64.b64encode(script.encode()).decode()
+        shell = 'exec sh -c "$(printf %s ' + encoded + ' | base64 -d)"'
+        destination = 'EXEC:' + _socat_quote('sh -c ' + shlex.quote(shell))
+        stack = contextlib.AsyncExitStack()
+        try:
+            address = await stack.enter_async_context(self._ssm_relay(destination, user))
+            local, child = socket.socketpair()
+            stack.callback(local.close)
+            stack.callback(child.close)
+            # This private bridge exposes only borrowed descriptors; subprocess
+            # objects and their I/O machinery do not escape the context.
+            process = await asyncio.create_subprocess_exec(
+                'socat', '-t', '60', 'STDIO', address,
+                stdin=child.fileno(), stdout=child.fileno(), stderr=asyncio.subprocess.DEVNULL,
+                start_new_session=True)
+            child.close()
+            stack.push_async_callback(_stop_process, process)
+            yield MachineCommandStream(read_fd=local.fileno(), write_fd=local.fileno())
+        finally:
+            await _cleanup(stack.aclose())
+
+    @contextlib.asynccontextmanager
+    async def filesystem_access(self, user=None):
+        # Debian/Ubuntu and RPM installations need no SSH subsystem.
         finder = (f'for p in {shlex.join(sftp_server_locations)}; do '
                   'if [ -x "$p" ]; then exec "$p"; fi; done; exit 127')
-        destination = 'EXEC:' + _socat_quote('sh -c ' + shlex.quote(finder))
-        async with self._ssm_relay(destination, user) as address:
-            path = Path(tempfile.mkdtemp(prefix='ssm-fs-', dir=self.config_layout.local_run_dir))
-            process = None
-            try:
-                with tempfile.TemporaryFile() as log:
-                    process = await asyncio.create_subprocess_exec(
-                        'socat', '-t', '60',
-                        'EXEC:' + _socat_quote(shlex.join(['sshfs', '-f', '-o', 'passive', ':/', str(path)])), address,
-                        stdin=asyncio.subprocess.DEVNULL, stdout=log, stderr=log,
-                        start_new_session=True)
-                    for _ in range(100):
-                        if process.returncode is not None:
-                            log.seek(0)
-                            raise RuntimeError('SSM sshfs failed: ' + log.read().decode(errors='replace'))
-                        if os.path.ismount(path):
-                            break
-                        await asyncio.sleep(.1)
-                    else:
-                        raise TimeoutError('SSM sshfs did not mount')
-                    yield path
-            finally:
-                async def cleanup_filesystem():
-                    try:
-                        if os.path.ismount(path):
-                            await _local('fusermount3', '-uz', path)
-                    finally:
-                        await _stop_process(process)
-                        # Never recursively delete a mountpoint: if unmount failed,
-                        # rmtree could delete files on the guest through the mount.
-                        if not os.path.ismount(path):
-                            path.rmdir()
-                await _cleanup(cleanup_filesystem())
+        async with self.command_stream(['sh', '-c', finder], user=user) as stream:
+            async with filesystem_from_stream(stream) as path:
+                yield path
 
 
 __all__ += ['AwsSsmMixin']

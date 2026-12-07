@@ -25,7 +25,7 @@ import pytest
 import yaml
 from carthage import base_injector, AsyncInjector, InjectionKey, dependency_quote, sh
 from carthage.machine import Machine
-from carthage.modeling import CarthageLayout, MachineModel, machine_implementation_key
+from carthage.modeling import CarthageLayout, MachineModel, NetworkConfigModel, machine_implementation_key
 from carthage.cloud_init import CloudInitConfig, CloudInitPlugin
 import carthage_aws
 from carthage_aws import AwsSsmVm
@@ -34,6 +34,85 @@ from carthage_aws.ssm import (
     _pending_cleanup, _cleanup, _ssm_session, _local, _start_session_plugin,
 )
 from carthage_aws.ssm_cloud_init import DebianLikeAwsSsmInstaller, _INSTALLER
+
+@pytest.fixture
+def ci_iam_script():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        'provision_ci_iam', Path(__file__).with_name('provision_ci_iam.py'))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_ci_iam_policy_scope(ci_iam_script):
+    policy = ci_iam_script.runner_policy('arn:aws:iam::123456789012:role/guest',
+                                        'arn:aws:iam::123456789012:instance-profile/guest')
+    statements = policy['Statement']
+    assert statements[0]['Action'] == ['ec2:*', 'ssm:*']
+    assert statements[1] == {
+        'Effect': 'Allow', 'Action': 'iam:PassRole',
+        'Resource': 'arn:aws:iam::123456789012:role/guest',
+        'Condition': {'StringEquals': {'iam:PassedToService': 'ec2.amazonaws.com'}}}
+    assert [s['Action'] for s in statements[2:]] == ['iam:GetInstanceProfile', 'iam:GetRole']
+    assert all(s['Resource'] != '*' for s in statements[1:])
+
+
+@pytest.mark.parametrize('apply,account,groups,remove_groups,message', [
+    (True, 'wrong', [], False, 'confirm-account'),
+    (True, '123456789012', [{'name': 'shared'}], False, 'Inherited permissions'),
+    (False, None, [{'name': 'shared'}], False, None),
+])
+def test_ci_iam_apply_guards(ci_iam_script, monkeypatch, tmp_path,  # pylint: disable=too-many-arguments,too-many-positional-arguments
+                             apply, account, groups, remove_groups, message):
+    from unittest.mock import Mock
+    iam = Mock()
+    before = {'user': {'Arn': 'arn:aws:iam::123456789012:user/runner'},
+              'attached': [], 'inline': {}, 'groups': groups}
+    monkeypatch.setattr(ci_iam_script, 'snapshot', lambda *_: before)
+    monkeypatch.setattr(ci_iam_script, 'optional', lambda *_args, **_kwargs: None)
+    backup = tmp_path/'permissions.json'
+    kwargs = {'apply': apply, 'confirm_account': account,
+              'snapshot_path': backup, 'remove_groups': remove_groups}
+    if message:
+        with pytest.raises(ValueError, match=message):
+            ci_iam_script.provision(iam, 'runner', 'guest', 'aws', '123456789012', **kwargs)
+    else:
+        plan = ci_iam_script.provision(iam, 'runner', 'guest', 'aws', '123456789012', **kwargs)
+        assert plan['remove_groups'] == ['shared']
+    assert not iam.mock_calls
+    assert not backup.exists()
+
+
+def test_ci_iam_existing_role_refuses_shared_permissions(ci_iam_script, monkeypatch):
+    from unittest.mock import Mock
+    iam = Mock()
+    role_arn = 'arn:aws:iam::123456789012:role/guest'
+    monkeypatch.setattr(ci_iam_script, 'snapshot', lambda *_: {
+        'user': {'Arn': 'arn:aws:iam::123456789012:user/runner'},
+        'attached': [], 'inline': {}, 'groups': []})
+    monkeypatch.setattr(ci_iam_script, 'optional',
+                        lambda _iam, operation, _key, **_kwargs:
+                        {'Arn': role_arn} if operation == 'get_role' else None)
+    monkeypatch.setattr(ci_iam_script, 'items',
+                        lambda _iam, operation, _key, **_kwargs:
+                        [{'PolicyArn': 'arn:aws:iam::aws:policy/AdministratorAccess'}]
+                        if operation == 'list_attached_role_policies' else [])
+    with pytest.raises(ValueError, match='refusing shared-role mutation'):
+        ci_iam_script.provision(iam, 'runner', 'guest', 'aws', '123456789012')
+    assert not iam.mock_calls
+
+
+def test_ssm_iam_read_only():
+    import ast
+    tree = ast.parse(Path(__file__).read_text(encoding='utf-8'))
+    exercise_ast = next(node for node in tree.body
+                        if isinstance(node, ast.AsyncFunctionDef) and node.name == 'exercise')
+    calls = [node.func.attr for node in ast.walk(exercise_ast)
+             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+             and isinstance(node.func.value, ast.Name) and node.func.value.id == 'iam']
+    assert calls == ['get_instance_profile']
+
 
 @pytest.mark.parametrize('resource', ['command', 'session'])
 def test_cancel_during_resource_creation(resource):
@@ -346,6 +425,101 @@ def test_socket_listener_unlinks_without_following(socket_directory, monkeypatch
     asyncio.run(check())
 
 
+@pytest.mark.skipif(shutil.which('socat') is None, reason='requires controller socat')
+def test_command_stream_binary_and_exact_arguments():
+    import contextlib
+    import sys
+
+    class RelayMachine(AwsSsmMixin):
+        runas_user = 'nobody'
+
+        @contextlib.asynccontextmanager
+        async def _ssm_relay(self, destination, user):
+            assert user == 'nobody'
+            yield destination
+
+    async def check():
+        value = 'spaces " \\ ;,$(false)\n café'
+        command = [sys.executable, '-c',
+                   'import os,sys; os.write(1,sys.argv[1].encode()); '
+                   'os.write(2,b"diagnostic"); '
+                   'data=os.read(0,4096); os.write(1,data)', value]
+        diagnostics = []
+        async with RelayMachine().command_stream(command, stderr=diagnostics.append) as stream:
+            fd = stream.read_fd
+            def exchange():
+                payload = bytes(range(256)) * 4
+                os.write(stream.write_fd, payload)
+                expected = value.encode() + payload
+                output = b''
+                while len(output) < len(expected):
+                    chunk = os.read(stream.read_fd, 4096)
+                    if not chunk:
+                        break
+                    output += chunk
+                assert output == expected
+            await asyncio.wait_for(asyncio.to_thread(exchange), 10)
+        with pytest.raises(OSError):
+            os.fstat(fd)
+        assert not diagnostics
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize('fail_body', [False, True])
+def test_socket_service_identity_and_owned_cleanup(fail_body):
+    import contextlib
+    events = []
+
+    class ServiceMachine(AwsSsmMixin):
+        runas_user = 'nobody'
+
+        @contextlib.asynccontextmanager
+        async def machine_running(self, **kwargs):
+            assert kwargs == {'ssh_online': True}
+            events.append('running')
+            try:
+                yield
+            finally:
+                events.append('stopped')
+
+        async def _ssm_script(self, script):
+            if script.startswith('set -eu;'):
+                assert '--uid=nobody' in script
+                assert '--expand-environment=no' in script
+                assert str(guest[0]) in script
+                events.append('start-service')
+            else:
+                assert script.startswith('systemctl stop carthage-ssm-service-')
+                events.append('stop-service')
+
+        @contextlib.asynccontextmanager
+        async def socket_forward(self, path, user=None):
+            assert path == guest[0] and user == 'nobody'
+            events.append('forward')
+            try:
+                yield Path('/controller/socket')
+            finally:
+                events.append('unforward')
+
+    guest = []
+    def command(path):
+        assert isinstance(path, Path) and path.is_absolute()
+        guest.append(path)
+        return ['service', path]
+
+    async def check():
+        try:
+            async with ServiceMachine().socket_service(command) as local:
+                assert local == Path('/controller/socket')
+                if fail_body:
+                    raise ValueError('body')
+        except ValueError:
+            assert fail_body
+        assert events == ['running', 'start-service', 'forward',
+                          'unforward', 'stop-service', 'stopped']
+    asyncio.run(check())
+
+
 class CommandMachine(AwsSsmMixin):
     id = 'i-00000000000000000'
     runas_user = 'root'
@@ -592,20 +766,27 @@ def test_unsupported_platform_fails_without_install(run_installer, distro, arch)
 
 
 
-@pytest.mark.parametrize('distro', ['ubuntu', 'debian'])
-def test_live_ssm(carthage_layout, loop, distro):
-    loop.run_until_complete(exercise(carthage_layout, distro))
+@pytest.mark.parametrize('distro,podman_user', [
+    ('ubuntu', 'root'), ('debian', 'root'), ('debian', 'poduser')])
+def test_live_ssm(carthage_layout, loop, distro, podman_user):
+    loop.run_until_complete(exercise(carthage_layout, distro, podman_user))
 
 
-async def exercise(carthage_layout, distro):  # pylint: disable=too-many-statements
+async def exercise(carthage_layout, distro, podman_user):  # pylint: disable=too-many-statements
     connection = await carthage_layout.ainjector.get_instance_async(carthage_aws.AwsConnection)
     session = connection.connection
     ec2 = connection.client
-    iam, ssm = [session.client(service, region_name=connection.region) for service in ('iam', 'ssm')]
-    subnet = await carthage_layout.our_net.access_by(carthage_aws.AwsSubnet, ready=True)
+    iam = session.client('iam', region_name=connection.region)
     name = 'carthage-ssm-test-' + uuid.uuid4().hex[:12]
-    role = profile = attached = False
-    sg = iid = None
+    profile_name = await carthage_layout.ainjector.get_instance_async(
+        InjectionKey('aws_iam_profile'))
+    if not profile_name:
+        raise RuntimeError('SSM tests require a preexisting aws_iam_profile provider')
+    # Read only: runner credentials must not provision or mutate IAM resources.
+    profile_info = iam.get_instance_profile(InstanceProfileName=profile_name)['InstanceProfile']
+    assert len(profile_info['Roles']) == 1
+    sg = machine = None
+    iid = None
     injector = carthage_layout.injector.claim(name)
     try:
         cloud = CloudInitConfig()
@@ -613,18 +794,7 @@ async def exercise(carthage_layout, distro):  # pylint: disable=too-many-stateme
         cloud.user_data.setdefault('runcmd', []).extend([
             ['systemctl', 'disable', '--now', 'ssh.service', 'ssh.socket'],
             ['shutdown', '-h', '+60']])
-        iam.create_role(RoleName=name, AssumeRolePolicyDocument=json.dumps({
-            'Version': '2012-10-17', 'Statement': [{'Effect': 'Allow',
-            'Principal': {'Service': 'ec2.amazonaws.com'}, 'Action': 'sts:AssumeRole'}]}))
-        role = True
-        iam.attach_role_policy(
-            RoleName=name, PolicyArn='arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore')
-        attached = True
-        iam.create_instance_profile(InstanceProfileName=name)
-        profile = True
-        iam.add_role_to_instance_profile(InstanceProfileName=name, RoleName=name)
-        sg = ec2.create_security_group(
-            GroupName=name, Description='Temporary SSM live test, no ingress', VpcId=subnet.vpc.id)['GroupId']
+
         if distro == 'ubuntu':
             owner, pattern = '099720109477', 'ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-amd64-server-*'
         else:
@@ -633,33 +803,46 @@ async def exercise(carthage_layout, distro):  # pylint: disable=too-many-stateme
             {'Name': 'name', 'Values': [pattern]},
             {'Name': 'state', 'Values': ['available']}])['Images']
         image = max(images, key=lambda i:i['CreationDate'])['ImageId']
-        await asyncio.sleep(12)
-        result = ec2.run_instances(ImageId=image, InstanceType='t3.small', MinCount=1, MaxCount=1,
-            IamInstanceProfile={'Name': name}, NetworkInterfaces=[{'DeviceIndex': 0,
-            'SubnetId': subnet.id, 'AssociatePublicIpAddress': True, 'Groups': [sg]}],
-            MetadataOptions={'HttpTokens': 'required'}, InstanceInitiatedShutdownBehavior='terminate',
-            UserData='#cloud-config\n'+yaml.safe_dump(cloud.user_data),
-            TagSpecifications=[{'ResourceType':'instance','Tags':[{'Key':'Name','Value':name}]}])
-        iid = result['Instances'][0]['InstanceId']
-        print('Created', iid, flush=True)
-        for _ in range(120):
-            status = ssm.describe_instance_information(
-                Filters=[{'Key':'InstanceIds','Values':[iid]}])['InstanceInformationList']
-            if status and status[0]['PingStatus'] == 'Online':
-                break
-            await asyncio.sleep(5)
-        else: raise TimeoutError('SSM agent did not register')
+
+        name_for_group = name
         class LiveLayout(CarthageLayout):
             layout_name = name
+
+            class no_ingress(carthage_aws.AwsSecurityGroup):
+                name = name_for_group
+                ingress_rules = []
+
             class vm(MachineModel):
+                name = name_for_group
+                aws_instance_type = 't3.small'
+                aws_user_data = '#cloud-config\n' + yaml.safe_dump(cloud.user_data)
                 add_provider(machine_implementation_key, dependency_quote(AwsSsmVm))
-                add_provider(InjectionKey('aws_id'), iid)
-                add_provider(InjectionKey('aws_readonly'), True)
+                add_provider(InjectionKey('aws_ami'), image)
+                add_provider(InjectionKey('aws_iam_profile'), profile_name)
+                add_provider(InjectionKey('aws_key_name'), None)
+
+                class net_config(NetworkConfigModel):
+                    add('eth0', mac=None, net=carthage_layout.our_net,
+                        aws_security_groups=[name_for_group])
+
         ainjector = injector(AsyncInjector)
         layout = await ainjector(LiveLayout)
-        machine = await layout.vm.injector(AsyncInjector).get_instance_async(Machine)
-        await machine.is_machine_running()
-        await machine.ssh_online()
+        sg = await layout.ainjector.get_instance_async(
+            InjectionKey(carthage_aws.AwsSecurityGroup, name=name, _ready=False))
+        await sg.async_become_ready()
+        print('Created security group', sg.id, flush=True)
+        machine = await layout.vm.injector(AsyncInjector).get_instance_async(
+            InjectionKey(Machine, _ready=False))
+        try:
+            await machine.async_become_ready()
+            await machine.start_machine()
+            await machine.ssh_online()
+        finally:
+            iid = machine.id
+            print('Owned instance', iid, 'profile', profile_name, flush=True)
+        instance = ec2.describe_instances(InstanceIds=[iid])['Reservations'][0]['Instances'][0]
+        assert 'KeyName' not in instance
+        assert not ec2.describe_security_groups(GroupIds=[sg.id])['SecurityGroups'][0]['IpPermissions']
         # Wait for cloud-init's helper installation without relying on SSH.
         await machine.run_command('cloud-init', 'status', '--wait')
         assert str(await machine.run_command('printf', '%s', 'a b; $(false)')) == 'a b; $(false)'
@@ -680,9 +863,21 @@ async def exercise(carthage_layout, distro):  # pylint: disable=too-many-stateme
                 assert str(await machine.run_command('stat','-c','%U','/tmp/ssm-user.bin')).strip() == 'nobody'
             assert root.is_mount()
         assert not root.exists()
-        await machine.run_command('systemd-run','--unit='+name+'-echo','--uid=nobody',
-            '--property=RuntimeMaxSec=600','socat','UNIX-LISTEN:/tmp/ssm-café.sock,fork,mode=0600','EXEC:cat')
-        async with machine.socket_forward('/tmp/ssm-café.sock', user='nobody') as local:
+        async with machine.command_stream(['cat'], user='nobody') as stream:
+            def stream_echo():
+                payload = bytes(range(256)) * 64
+                os.write(stream.write_fd, payload)
+                output = b''
+                while len(output) < len(payload):
+                    chunk = os.read(stream.read_fd, len(payload) - len(output))
+                    if not chunk:
+                        break
+                    output += chunk
+                assert output == payload
+            await asyncio.wait_for(asyncio.to_thread(stream_echo), 30)
+        async with machine.socket_service(
+                lambda path: ['socat', f'UNIX-LISTEN:{path},fork,mode=0600', 'EXEC:cat'],
+                user='nobody') as local:
             assert local.stat().st_mode & 0o777 == 0o600
             def echo(n):
                 payload = bytes(range(256))*64+bytes([n])
@@ -699,27 +894,65 @@ async def exercise(carthage_layout, distro):  # pylint: disable=too-many-stateme
                     assert output==payload
             await asyncio.gather(*(asyncio.to_thread(echo,n) for n in range(8)))
         assert not local.exists()
+        # Exercise the actual Podman consumer of socket_service and command_stream.
+        from carthage.podman.container_host import RemotePodmanHost
+        await machine.run_command('apt-get', 'update')
+        await machine.run_command('env', 'DEBIAN_FRONTEND=noninteractive',
+                                  'apt-get', 'install', '-y', 'podman', 'uidmap',
+                                  'slirp4netns', 'fuse-overlayfs', 'dbus-user-session')
+        if podman_user != 'root':
+            await machine.run_command('useradd', '--create-home', '--shell', '/bin/bash', podman_user)
+            await machine.run_command('loginctl', 'enable-linger', podman_user)
+            uid = str(await machine.run_command('id', '-u', podman_user)).strip()
+            await machine.run_command('systemctl', 'start', f'user@{uid}.service')
+            assert str(await machine.run_command('stat', '-c', '%U', f'/run/user/{uid}')).strip() == podman_user
+            assert str(await machine.run_command('id', '-un', _user=podman_user)).strip() == podman_user
+        host = await machine.ainjector(RemotePodmanHost, machine=machine, user=podman_user)
+        volume, container = name + '-volume', name + '-container'
+        try:
+            info = json.loads(str(await host.podman('info', '--format=json', _log=False)))
+            assert info['host']['security']['rootless'] is (podman_user != 'root')
+            await host.podman('volume', 'create', volume, _log=False)
+            async with host.filesystem_access_volume(volume) as path:
+                (path/'ssm-volume.bin').write_bytes(data)
+                assert (path/'ssm-volume.bin').read_bytes() == data
+            assert not path.exists()
+            await host.podman('run', '-d', '--name', container,
+                              '-v', volume + ':/volume', 'docker.io/library/debian:stable-slim',
+                              'sleep', '900', _log=False)
+            async with host.filesystem_access_container(container) as path:
+                (path/'tmp/ssm-container.bin').write_bytes(data)
+                assert (path/'tmp/ssm-container.bin').read_bytes() == data
+            assert not path.exists()
+            output = await host.podman('exec', container, 'sh', '-c',
+                'cmp /tmp/ssm-container.bin /volume/ssm-volume.bin && printf podman-ssm-ok',
+                _log=False)
+            assert str(output) == 'podman-ssm-ok'
+            print('Passed RemotePodmanHost API, running container, volume and container filesystem',
+                  flush=True)
+        finally:
+            try:
+                await host.podman('rm', '-f', '--ignore', container, _log=False)
+                await host.podman('volume', 'rm', '-f', volume, _log=False)
+            finally:
+                await host.stop_container_host()
         # Every forwarding/mount context removed its guest helper directory.
         remaining = await machine.run_command('sh', '-c', 'find /run -maxdepth 1 -name "carthage-ssm-*" -print')
         assert not str(remaining).strip()
         print('Passed commands, users, cloud-init provisioning, nested mounts, concurrent sockets and relay cleanup',
               flush=True)
     finally:
-        injector.close()
-        if iid:
-            ec2.terminate_instances(InstanceIds=[iid])
-            await asyncio.to_thread(ec2.get_waiter('instance_terminated').wait, InstanceIds=[iid])
-            instance = ec2.describe_instances(InstanceIds=[iid])['Reservations'][0]['Instances'][0]
-            assert instance['State']['Name'] == 'terminated'
-            print('Terminated', iid, flush=True)
-        if sg:
-            ec2.delete_security_group(GroupId=sg)
+        if machine and machine.mob:
+            await machine.delete()
+            if iid:
+                instance = ec2.describe_instances(InstanceIds=[iid])['Reservations'][0]['Instances'][0]
+                assert instance['State']['Name'] == 'terminated'
+                print('Terminated', iid, flush=True)
+        if sg and sg.mob:
+            sg_id = sg.id
+            await sg.delete()
             assert not ec2.describe_security_groups(Filters=[{'Name':'group-name','Values':[name]}])['SecurityGroups']
-        if profile:
-            iam.remove_role_from_instance_profile(InstanceProfileName=name,RoleName=name)
-            iam.delete_instance_profile(InstanceProfileName=name)
-        if attached:
-            iam.detach_role_policy(RoleName=name, PolicyArn='arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore')
-        if role:
-            iam.delete_role(RoleName=name)
+            print('Deleted security group', sg_id, flush=True)
+        injector.close()
+
         print('Temporary AWS resources deleted', flush=True)

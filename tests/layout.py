@@ -21,6 +21,9 @@ class test_layout(CarthageLayout, PublicDnsManagement, AnsibleModelMixin):
 
     layout_name = 'aws_test'
 
+    # Provisioned out of band by tests/provision_ci_iam.py, never by the runner.
+    aws_iam_profile = 'carthage-ci-ssm-guest'
+
     # We need to restrict to a deterministic set of availability zones
     # because us-east-1e cannot contain t3.micro and because if we
     # leave volumes around we want them to be in the right place next
