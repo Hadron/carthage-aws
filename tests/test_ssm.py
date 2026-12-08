@@ -465,6 +465,48 @@ def test_command_stream_binary_and_exact_arguments():
     asyncio.run(check())
 
 
+@pytest.mark.skipif(shutil.which('socat') is None, reason='requires controller socat')
+@pytest.mark.parametrize('fail_body', [False, True])
+def test_command_stream_exit_delivers_stdin_eof(tmp_path, fail_body):
+    import contextlib
+    import sys
+
+    marker = tmp_path / 'stdin-eof'
+
+    class RelayMachine(AwsSsmMixin):
+        runas_user = 'root'
+
+        @contextlib.asynccontextmanager
+        async def _ssm_relay(self, destination, user):
+            assert user == 'root'
+            try:
+                yield destination  # Real socat; only AWS/TLS setup is replaced.
+            finally:
+                assert marker.read_bytes() == b'payload'
+
+    async def check():
+        command = [sys.executable, '-c',
+                   'import os,pathlib,sys; os.write(1,b"ready"); '
+                   'data=sys.stdin.buffer.read(); '
+                   'pathlib.Path(sys.argv[1]).write_bytes(data)', str(marker)]
+        try:
+            async with RelayMachine().command_stream(command) as stream:
+                fd = stream.write_fd
+                assert await asyncio.wait_for(
+                    asyncio.to_thread(os.read, stream.read_fd, 5), 5) == b'ready'
+                os.write(fd, b'payload')
+                assert not marker.exists()
+                if fail_body:
+                    raise ValueError('body')
+        except ValueError:
+            assert fail_body
+        assert marker.read_bytes() == b'payload'
+        with pytest.raises(OSError):
+            os.fstat(fd)
+
+    asyncio.run(check())
+
+
 @pytest.mark.parametrize('fail_body', [False, True])
 def test_socket_service_identity_and_owned_cleanup(fail_body):
     import contextlib

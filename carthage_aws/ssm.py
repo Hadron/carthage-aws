@@ -138,6 +138,20 @@ async def _stop_process(process):
         await process.wait()
 
 
+async def _close_command_stream(local, process):
+    """Initiate stdin EOF before bounded, best-effort relay termination."""
+    with contextlib.suppress(OSError):
+        local.shutdown(socket.SHUT_WR)
+    try:
+        # Give socat time to forward EOF before terminating its process group.
+        # A stalled network must not hold context teardown indefinitely.
+        await asyncio.wait_for(process.wait(), 1)
+    except TimeoutError:
+        pass
+    finally:
+        await _stop_process(process)
+
+
 async def _start_session_plugin(plugin, session, client, target, log):
     """Pass session credentials through the plugin's supported child environment."""
     return await asyncio.create_subprocess_exec(
@@ -390,7 +404,14 @@ exit 1
 
         SSM cannot stream guest stderr callbacks: service diagnostics remain in
         the guest journal under the carthage-ssm-service-* unit. The callback is
-        accepted for Machine API compatibility but is not invoked.
+        accepted for Machine API compatibility but is not invoked. Remote service
+        exit status is not available through this context.
+
+        Context exit attempts to stop the owned systemd service and remove its
+        socket directory, even when the body fails. Teardown is best effort,
+        not a guarantee of remote termination after connectivity loss. The guest
+        unit has a one-hour lifetime; callers should configure protocol-appropriate
+        idle timeouts because network disconnect detection may be delayed.
         """
         user = self.runas_user if user is None else user
         unit = 'carthage-ssm-service-' + uuid.uuid4().hex
@@ -421,11 +442,19 @@ exit 1
                              stderr: Callable[[bytes], None] | None = None):  # pylint: disable=unused-argument
         """Borrow a full-duplex binary descriptor for one remote command.
 
-        Descriptors are valid only in this context. Guest command stderr stays
-        in the relay's guest journal, not protocol stdout; SSM cannot deliver it
-        to the optional diagnostic callback. Remote command exit status is not
-        available; after directional EOF the relay permits up to 60 seconds for
-        the other direction. Guest helpers have a one-hour lifetime.
+        Descriptors are borrowed, valid only in this context, and closed by the
+        transport; callers must not close them. Context exit closes command stdin
+        by initiating EOF before stopping the relay. It does not guarantee that
+        an arbitrary command exits: commands may ignore stdin, and a network
+        failure can delay delivery of EOF. No remote exit status is available,
+        and EOF alone does not distinguish success from command/transport failure.
+
+        Guest command stderr stays in the relay's guest journal, not protocol
+        stdout; the optional diagnostic callback is accepted but never invoked.
+        After directional EOF the relay permits up to 60 seconds for the other
+        direction. Guest helpers have a one-hour lifetime. Callers should apply
+        protocol-appropriate idle timeouts rather than rely on prompt disconnect
+        detection or remote process termination.
         """
         if not command or isinstance(command, (str, bytes)):
             raise ValueError('command_stream requires an argv sequence')
@@ -448,7 +477,7 @@ exit 1
                 stdin=child.fileno(), stdout=child.fileno(), stderr=asyncio.subprocess.DEVNULL,
                 start_new_session=True)
             child.close()
-            stack.push_async_callback(_stop_process, process)
+            stack.push_async_callback(_close_command_stream, local, process)
             yield MachineCommandStream(read_fd=local.fileno(), write_fd=local.fileno())
         finally:
             await _cleanup(stack.aclose())
