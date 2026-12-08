@@ -20,7 +20,15 @@ jobs:
           podman pull ghcr.io/hadron/carthage:latest
           podman run -eAWS_\* -v`pwd`:/carthage_aws -d --name carthage --privileged --device=/dev/fuse carthage:latest
           podman exec carthage apt update
-          podman exec carthage apt -y install python3-pytest python3-boto3
+          podman exec carthage apt-get -y install python3-pytest python3-boto3 curl
+          podman exec carthage sh -ec '
+            curl --fail --show-error --silent --location \
+              https://s3.amazonaws.com/session-manager-downloads/plugin/latest/ubuntu_64bit/session-manager-plugin.deb \
+              --output /tmp/session-manager-plugin.deb
+            dpkg -i /tmp/session-manager-plugin.deb
+            session-manager-plugin --version
+            rm /tmp/session-manager-plugin.deb
+          '
 
       - name: run tests
         run: |

@@ -7,7 +7,8 @@
 # LICENSE for details.
 """SSM protocol/provisioning tests and integration with the normal AWS test layout."""
 # pytest fixtures intentionally share their names with test arguments.
-# pylint: disable=redefined-outer-name
+# Keep SSM coverage together in this test module.
+# pylint: disable=redefined-outer-name,too-many-lines
 import asyncio
 import json
 import os
@@ -24,6 +25,7 @@ from botocore.stub import Stubber
 import pytest
 import yaml
 from carthage import base_injector, AsyncInjector, InjectionKey, dependency_quote, sh
+from carthage.config import ConfigLayout
 from carthage.machine import Machine
 from carthage.modeling import CarthageLayout, MachineModel, NetworkConfigModel, machine_implementation_key
 from carthage.cloud_init import CloudInitConfig, CloudInitPlugin
@@ -398,6 +400,7 @@ def test_socket_listener_unlinks_without_following(socket_directory, monkeypatch
 
         @contextlib.asynccontextmanager
         async def _ssm_relay(self, destination, user):
+            assert user == self.runas_user
             assert destination == 'UNIX-CONNECT:' + _socat_quote(str(target))
             yield destination
 
@@ -808,10 +811,45 @@ def test_unsupported_platform_fails_without_install(run_installer, distro, arch)
 
 
 
+@pytest.fixture
+def ssm_live_layout(request):
+    plugin = base_injector(ConfigLayout).aws.ssm_session_manager_plugin
+    if shutil.which(plugin) is None:
+        pytest.skip(f'requires controller session-manager plugin: {plugin}')
+    # Resolve the AWS-initializing fixture only after checking local prerequisites.
+    return request.getfixturevalue('carthage_layout')
+
+
+@pytest.mark.parametrize('plugin,available', [
+    ('session-manager-plugin', False),
+    ('session-manager-plugin', True),
+    ('/custom/session-manager-plugin', True),
+    ('/missing/session-manager-plugin', False),
+])
+def test_ssm_live_layout_prerequisite(monkeypatch, plugin, available):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    config = SimpleNamespace(aws=SimpleNamespace(ssm_session_manager_plugin=plugin))
+    injector = Mock(return_value=config)
+    monkeypatch.setitem(ssm_live_layout.__wrapped__.__globals__, 'base_injector', injector)
+    which = Mock(return_value=plugin if available else None)
+    monkeypatch.setattr(shutil, 'which', which)
+    request = Mock()
+    if available:
+        assert ssm_live_layout.__wrapped__(request) is request.getfixturevalue.return_value
+        request.getfixturevalue.assert_called_once_with('carthage_layout')
+    else:
+        with pytest.raises(pytest.skip.Exception, match='requires controller session-manager plugin'):
+            ssm_live_layout.__wrapped__(request)
+        request.getfixturevalue.assert_not_called()
+    injector.assert_called_once_with(ConfigLayout)
+    which.assert_called_once_with(plugin)
+
+
 @pytest.mark.parametrize('distro,podman_user', [
     ('ubuntu', 'root'), ('debian', 'root'), ('debian', 'poduser')])
-def test_live_ssm(carthage_layout, loop, distro, podman_user):
-    loop.run_until_complete(exercise(carthage_layout, distro, podman_user))
+def test_live_ssm(ssm_live_layout, loop, distro, podman_user):
+    loop.run_until_complete(exercise(ssm_live_layout, distro, podman_user))
 
 
 async def exercise(carthage_layout, distro, podman_user):  # pylint: disable=too-many-statements
